@@ -33,6 +33,9 @@ const productEndpoint = (pdvRef: string) =>
   `${ORIGIN}/api/service/produits/v4/pdvs/${encodeURIComponent(pdvRef)}/products/byKeywordAndCategory`;
 const cartEndpoint = (pdvRef: string) =>
   `${ORIGIN}/api/service/panier/v1/stores/${encodeURIComponent(pdvRef)}/carts`;
+/** Basket route used by the site once the customer is logged in. */
+const accountCartEndpoint = (cartId: string) =>
+  `${ORIGIN}/api/service/cart/v2/carts/${encodeURIComponent(cartId)}`;
 
 interface ApiCartSnapshot {
   carts: unknown[];
@@ -84,6 +87,8 @@ export class IntermarcheClient implements GroceryClient {
   private lastCartSnapshot?: ApiCartSnapshot;
   private userAgent?: string;
   private identifiers?: { deviceFp: string; sessionId: string };
+  /** True once a basket request has gone through the logged-in customer's route. */
+  private accountCartActive = false;
 
   constructor(
     private readonly config: IntermarcheConfig,
@@ -245,26 +250,38 @@ export class IntermarcheClient implements GroceryClient {
     acceptSubstitution?: boolean,
   ): Promise<Cart> {
     const now = new Date().toISOString();
-    const events: CartEvent[] = [
-      {
-        catalog: "PDV",
-        itemId: productId,
-        quantity,
-        dateTime: now,
-        type: "QUANTITY",
-        trackingCode: this.trackingCodes.get(productId),
-      },
-    ];
-    if (acceptSubstitution !== undefined) {
+    // The anonymous route takes the absolute quantity; the account route adds the event's
+    // quantity to the line (the site sends -1 for its minus button), so send the difference.
+    const current = state.cart.items.find((item) => item.product.id === productId)?.quantity ?? 0;
+    const eventQuantity = this.accountCartActive ? quantity - current : quantity;
+    const events: CartEvent[] = [];
+    if (!this.accountCartActive || eventQuantity !== 0) {
       events.push({
         catalog: "PDV",
         itemId: productId,
-        acceptSubstitution,
+        quantity: eventQuantity,
         dateTime: now,
-        type: "PRODUCT_SUBSTITUTION",
+        type: "QUANTITY",
+        trackingCode: this.trackingCodes.get(productId),
+        // The account route reads the choice from the quantity event itself, as the site sends it.
+        ...(this.accountCartActive && acceptSubstitution !== undefined ? { acceptSubstitution } : {}),
       });
     }
-    return this.synchronizeEvents(state, events);
+    const substitution: CartEvent | undefined =
+      acceptSubstitution === undefined
+        ? undefined
+        : { catalog: "PDV", itemId: productId, acceptSubstitution, dateTime: now, type: "PRODUCT_SUBSTITUTION" };
+    if (substitution && !this.accountCartActive) events.push(substitution);
+    let cart = events.length > 0 ? await this.synchronizeEvents(state, events) : state.cart;
+    // On the account route a substitution event sent together with a quantity event leaves an
+    // existing line unchanged, so it goes in its own request, dated after the quantity change.
+    const line = cart.items.find((item) => item.product.id === productId);
+    if (substitution && this.accountCartActive && line && line.acceptSubstitution !== acceptSubstitution) {
+      cart = await this.synchronizeEvents({ ...state, cart }, [
+        { ...substitution, dateTime: new Date().toISOString() },
+      ]);
+    }
+    return cart;
   }
 
   private async synchronizeEvents(state: CartState, events: CartEvent[]): Promise<Cart> {
@@ -274,27 +291,43 @@ export class IntermarcheClient implements GroceryClient {
     return normalizeCartResponse(raw, context, state.cart.id).cart;
   }
 
-  private cartRequest(
+  private async cartRequest(
     context: BrowserContext,
     cartId: string | undefined,
     events: CartEvent[],
   ): Promise<unknown> {
+    const body = {
+      customerDateTime: new Date().toISOString(),
+      events,
+      lastSynchronizedCart:
+        this.lastCartSnapshot ?? { carts: [], synchronizeDateTime: new Date().toISOString() },
+    };
+    const accountCart = () => {
+      this.accountCartActive = true;
+      const params = new URLSearchParams();
+      for (const action of ["BENEFITS", "ANIMATIONS", "MEAL_VOUCHERS"]) params.append("actions", action);
+      params.set("storeId", context.pdvRef!);
+      return this.request("cart", "PATCH", `${accountCartEndpoint(cartId!)}?${params}`, body);
+    };
+    if (cartId && (this.accountCartActive || isAccountCart(context.persistedCart))) return accountCart();
+
     const params = new URLSearchParams({
       actions: "VALUATION,ANIMATIONS",
       isActiveAnonymousPersistence: "true",
     });
     if (cartId) params.set("anonymousCartId", cartId);
-    return this.request("panier", "POST", `${cartEndpoint(context.pdvRef!)}?${params}`, {
-      customerDateTime: new Date().toISOString(),
-      events,
-      lastSynchronizedCart:
-        this.lastCartSnapshot ?? { carts: [], synchronizeDateTime: new Date().toISOString() },
-    });
+    try {
+      return await this.request("panier", "POST", `${cartEndpoint(context.pdvRef!)}?${params}`, body);
+    } catch (error) {
+      // The anonymous route answers UNKNOWN_CART_ID for the basket of a logged-in customer.
+      if (!cartId || !errorMessage(error).includes("UNKNOWN_CART_ID")) throw error;
+      return accountCart();
+    }
   }
 
   private async request(
-    service: "produits" | "panier",
-    method: "POST",
+    service: "produits" | "panier" | "cart",
+    method: "POST" | "PATCH",
     url: string,
     body: unknown,
   ): Promise<unknown> {
@@ -336,6 +369,9 @@ export class IntermarcheClient implements GroceryClient {
                   "x-itm-sponsored-page": "true",
                 }
               : {}),
+            ...(service === "cart"
+              ? { "x-oauth": "true", "x-glm-app-name": "red_fo_desktop", "x-glm-app-version": "3" }
+              : {}),
           },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
@@ -355,6 +391,12 @@ export class IntermarcheClient implements GroceryClient {
       );
     });
   }
+}
+
+/** True when the site's persisted basket state says the basket belongs to a logged-in customer. */
+function isAccountCart(persistedCart: unknown): boolean {
+  const flag = asObject(persistedCart)?.isLastCartConnected;
+  return flag === true || flag === "true";
 }
 
 export function snapshotFromResponse(raw: unknown): ApiCartSnapshot {

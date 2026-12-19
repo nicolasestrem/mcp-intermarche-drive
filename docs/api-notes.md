@@ -152,6 +152,24 @@ The first baseline comes from the narrow `persist:cart` snapshot when available.
 
 Current responses contain root totals and `carts[].items[]`. `normalizeCartResponse()` accepts the current shape and a small set of older envelope names. It returns one MCP cart containing the flattened lines across sub-carts.
 
+### Logged-in customers
+
+Observed on 2026-12-18: once the customer is logged in, the site no longer uses the route above, which answers `404 UNKNOWN_CART_ID` for the account basket. It calls:
+
+```text
+PATCH /api/service/cart/v2/carts/{cartId}
+  ?actions=BENEFITS&actions=ANIMATIONS&actions=MEAL_VOUCHERS
+  &storeId={pdvRef}
+```
+
+with `x-oauth: true` and `x-service-name: cart`. The body and the response keep the same shape, with three differences in behaviour:
+
+- A `QUANTITY` event carries a difference, not an absolute quantity. The site sends `-1` for its minus button. The client sends `target - current`.
+- A `PRODUCT_SUBSTITUTION` event sent in the same request as a `QUANTITY` event, or dated before the line's last change, leaves an existing line unchanged. The client sends it in a second request with a fresh `dateTime`.
+- The client picks this route when `persist:cart` has `isLastCartConnected: true`, and falls back to it when the anonymous route answers `UNKNOWN_CART_ID`.
+
+The anonymous route was not re-checked on that date.
+
 ### Quantity event
 
 ```json
